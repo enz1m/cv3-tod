@@ -10,10 +10,25 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "=0.4.13"
 cv3-core = { path = "../crates/cv3-core" }
+cv3-wire = { path = "../crates/cv3-wire" }
 
 [[bin]]
 name = "frame_parser"
 path = "fuzz_targets/frame_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "object_reply"
+path = "fuzz_targets/object_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_exchange"
+path = "fuzz_targets/wire_exchange.rs"
 test = false
 doc = false
 bench = false

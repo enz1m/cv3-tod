@@ -18,6 +18,14 @@ fn exercise(bytes: &[u8]) {
     let _ = cv3_core::inventory::scan_tlv(bytes);
     let _ = cv3_core::tlv::scan_tlv(bytes);
     let _ = Transcript::from_bytes(bytes);
+    let _ = cv3_core::objects::parse_object_list(bytes, cv3_core::objects::MAX_LIST_CAPACITY);
+    if let Ok(state) = cv3_core::host_state::HostState::parse(bytes) {
+        assert_eq!(
+            cv3_core::host_state::HostState::parse(state.render().as_bytes()),
+            Ok(state),
+            "a record that parses renders back to itself"
+        );
+    }
 }
 
 #[test]
@@ -160,5 +168,37 @@ fn corrupt_transcripts_never_panic() {
             altered[position] = value;
             let _ = Transcript::from_bytes(&altered);
         }
+    }
+}
+
+#[test]
+fn near_valid_object_lists_and_host_records_never_panic() {
+    let mut state = 0x0bad_cafe_f00d_1234u64;
+    for _ in 0..20_000 {
+        let handles = (next(&mut state) % 8) as u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&((next(&mut state) % 5) as u32).to_le_bytes());
+        // A declared length near the truth, sometimes lying.
+        let declared = handles * 4 + (next(&mut state) % 3) as u32;
+        bytes.extend_from_slice(&declared.to_le_bytes());
+        for _ in 0..handles {
+            bytes.extend_from_slice(&(next(&mut state) as u32).to_le_bytes());
+        }
+        bytes.truncate((next(&mut state) % (bytes.len() as u64 + 1)) as usize);
+        let capacity = (next(&mut state) % 64) as u32;
+        if let Ok(list) = cv3_core::objects::parse_object_list(&bytes, capacity) {
+            assert!(list.len() * 4 <= capacity as usize);
+        }
+
+        let mut record = String::from("cv3-host-state 1\n");
+        for _ in 0..(next(&mut state) % 4) {
+            match next(&mut state) % 4 {
+                0 => record.push_str(&format!("owned {:08x}\n", next(&mut state) as u32)),
+                1 => record.push_str(&format!("device {:064x}\n", next(&mut state))),
+                2 => record.push_str("owned \n"),
+                _ => record.push_str(&format!("{:x}\n", next(&mut state))),
+            }
+        }
+        exercise(record.as_bytes());
     }
 }
