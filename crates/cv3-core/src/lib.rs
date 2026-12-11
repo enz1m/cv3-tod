@@ -25,6 +25,7 @@ pub mod enrol;
 pub mod event;
 pub mod frame;
 pub mod handshake;
+pub mod host_state;
 pub mod identify;
 pub mod inventory;
 pub mod objects;

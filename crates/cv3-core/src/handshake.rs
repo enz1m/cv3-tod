@@ -254,7 +254,8 @@ impl Handshake {
             self.host_nonce.len(),
             SessionKey::new(key),
             0,
-        ))
+        )
+        .with_device_key(&self.device_public))
     }
 }
 

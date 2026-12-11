@@ -21,11 +21,13 @@ use std::collections::VecDeque;
 
 use cv3_core::bind::{
     BindError, BoundEnrolment, ENROL_STAGES, EnrolAndBind, EnrolFailure, EnrolStages,
+    TEMPLATE_MAY_REMAIN,
 };
 use cv3_core::capture::CaptureError;
 use cv3_core::enrol::EnrolError;
 use cv3_core::event::{Action, TransportError};
 use cv3_core::handshake::{Handshake, HandshakeError};
+use cv3_core::host_state::{DeviceCheck, HostState};
 use cv3_core::identify::{Gallery, GalleryEntry, Identify, IdentifyError, IdentifyOutcome};
 use cv3_core::operation::Operation;
 use cv3_core::print::{PRINT_PAYLOAD_LEN, PrintPayload};
@@ -36,6 +38,11 @@ use cv3_wire::{
 };
 
 use crate::secret::{EnrolIvs, Secrets, VerifyIvs};
+use crate::store::StateStore;
+
+/// Where `fprintd` keeps this driver's prints. A refused sensor cannot be claimed, so the prints
+/// cannot be deleted through `fprintd`; the refusal names the files instead.
+const PRINT_FILES: &str = "/var/lib/fprint/*/cv3";
 
 /// What the shim should tell `libfprint` when an operation ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,6 +404,9 @@ enum Job {
     Identifying(Box<IdentifyRun>),
     Enrolling(Box<EnrolRun>),
     Closing(CloseRun),
+    /// An opened session is being closed again because the sensor is not the pinned chip; the
+    /// outcome is reported once the handle is released.
+    Refusing(CloseRun, Outcome),
     Finished,
 }
 
@@ -572,6 +582,10 @@ pub struct Plugin {
     payload: Option<[u8; PRINT_PAYLOAD_LEN]>,
     /// The gallery position of the last successful identification, until the shim takes it.
     matched: Option<usize>,
+    /// Where the host's record of the sensor lives.
+    store: StateStore,
+    /// The record as loaded when the session opened, kept current by every change.
+    state: HostState,
 }
 
 impl Default for Plugin {
@@ -582,13 +596,40 @@ impl Default for Plugin {
 
 impl Plugin {
     pub fn new() -> Self {
+        Self::with_store(StateStore::default())
+    }
+
+    /// A plugin whose host state lives in `store`. Test support; [`Self::new`] uses the default.
+    pub fn with_store(store: StateStore) -> Self {
         Self {
             job: Job::Idle,
             progress: VecDeque::new(),
             reported: Reported::default(),
             payload: None,
             matched: None,
+            store,
+            state: HostState::default(),
         }
+    }
+
+    /// The host state as this plugin last saw it. Test support.
+    pub fn host_state(&self) -> &HostState {
+        &self.state
+    }
+
+    /// Records templates this host committed, pinning the sensor if it is not pinned yet.
+    fn record_owned(&mut self, handles: &[u32], device: [u8; 32]) -> Result<(), String> {
+        let mut state = self.state.clone();
+        state.owned.extend(handles.iter().copied());
+        if state.device.is_none() {
+            state.device = Some(device);
+        }
+        if state == self.state {
+            return Ok(());
+        }
+        self.store.save(&state)?;
+        self.state = state;
+        Ok(())
     }
 
     /// Starts the handshake and returns the first transfer.
@@ -637,6 +678,10 @@ impl Plugin {
             Job::Closing(mut run) => {
                 let step = run.on_io_result(reply);
                 self.after_close_step(run, step)
+            }
+            Job::Refusing(mut run, outcome) => {
+                let step = run.on_io_result(reply);
+                self.after_refusal_step(run, outcome, step)
             }
             other => {
                 self.job = other;
@@ -818,7 +863,7 @@ impl Plugin {
                 self.job = Job::Finished;
                 Step::Finished(Outcome::ok())
             }
-            Job::Opening(_) | Job::Closing(_) => {
+            Job::Opening(_) | Job::Closing(_) | Job::Refusing(..) => {
                 self.job = Job::Finished;
                 Step::Finished(Outcome {
                     kind: OutcomeKind::Ok,
@@ -855,11 +900,60 @@ impl Plugin {
                 self.job = Job::Opening(Box::new(run));
                 Step::transfer(transfer)
             }
-            OpenStep::Opened(session) => {
+            OpenStep::Opened(session) => self.admit(session),
+            OpenStep::Failed(outcome) => {
+                self.job = Job::Finished;
+                Step::Finished(outcome)
+            }
+        }
+    }
+
+    /// Keeps an opened session only when the sensor is the chip this host pinned.
+    ///
+    /// A sensor with another identity key, or a host record that cannot be read, is closed again
+    /// and the open fails: nothing is matched against a device the host cannot recognise.
+    fn admit(&mut self, session: Session) -> Step {
+        let refusal = match self.store.load() {
+            Err(error) => Some(format!(
+                "cv3: refusing the sensor, the host state is unreadable: {error}. Restore it, or \
+                 remove it and the prints under {PRINT_FILES} as root, then enrol again"
+            )),
+            Ok(state) => match state.check_device(&session.device_key_digest()) {
+                DeviceCheck::Mismatch => Some(format!(
+                    "cv3: refusing the sensor: its identity key is not the pinned one. If the \
+                     sensor or system board was replaced, remove {}/{} and the prints under \
+                     {PRINT_FILES} as root, then enrol again",
+                    crate::store::DEFAULT_DIR,
+                    crate::store::FILE_NAME,
+                )),
+                DeviceCheck::Pinned | DeviceCheck::Unpinned => {
+                    self.state = state;
+                    None
+                }
+            },
+        };
+        match refusal {
+            None => {
                 self.job = Job::Session(session);
                 Step::Finished(Outcome::ok())
             }
-            OpenStep::Failed(outcome) => {
+            Some(message) => {
+                let handle = session.handle;
+                drop(session);
+                let mut run = CloseRun::new(handle);
+                let step = run.start();
+                self.after_refusal_step(run, Outcome::error(OutcomeKind::Proto, message), step)
+            }
+        }
+    }
+
+    fn after_refusal_step(&mut self, run: CloseRun, outcome: Outcome, step: CloseStep) -> Step {
+        match step {
+            CloseStep::Transfer(transfer) => {
+                self.job = Job::Refusing(run, outcome);
+                Step::transfer(transfer)
+            }
+            CloseStep::Finished(_) => {
                 self.job = Job::Finished;
                 Step::Finished(outcome)
             }
@@ -896,8 +990,13 @@ impl Plugin {
                 Ok(Verification { verdict, session }) => {
                     // The session stays open and usable for the next operation: a no-match is a
                     // result, not a failure, and verify never closes the session itself.
+                    let device = session.device_key_digest();
                     self.job = Job::Session(session);
                     if print.accepts(&verdict) {
+                        // A print enrolled before the host kept a record is adopted at its first
+                        // match: the pinned chip just proved it holds the template. Failing to
+                        // write the record must not turn a match into a failure.
+                        let _ = self.record_owned(&[print.match_id()], device);
                         Step::Finished(Outcome::ok())
                     } else {
                         Step::Finished(Outcome::error(
@@ -935,10 +1034,18 @@ impl Plugin {
                 output,
                 failure: io_failure,
             } => match output {
-                Ok(IdentifyOutcome::Matched { index, session, .. }) => {
+                Ok(IdentifyOutcome::Matched {
+                    index,
+                    session,
+                    verdict,
+                }) => {
                     // The session stays open for the next operation; the shim reports the print at
                     // this gallery position, which is the exact object libfprint handed us.
+                    let device = session.device_key_digest();
                     self.job = Job::Session(session);
+                    if let Some(handle) = verdict.matched_handle {
+                        let _ = self.record_owned(&[handle], device);
+                    }
                     self.matched = Some(index);
                     Step::Finished(Outcome::ok())
                 }
@@ -987,10 +1094,26 @@ impl Plugin {
                 failure: io_failure,
             } => match output {
                 Ok(bound) => {
-                    self.payload = Some(bound.payload_bytes());
-                    // The session stays open and usable for the next operation.
-                    self.job = Job::Session(bound.session);
-                    Step::Finished(Outcome::ok())
+                    let device = bound.session.device_key_digest();
+                    match self.record_owned(&[bound.match_id], device) {
+                        Ok(()) => {
+                            self.payload = Some(bound.payload_bytes());
+                            // The session stays open and usable for the next operation.
+                            self.job = Job::Session(bound.session);
+                            Step::Finished(Outcome::ok())
+                        }
+                        Err(error) => {
+                            // A print the host cannot pin to this sensor is not stored.
+                            self.job = Job::Session(bound.session);
+                            Step::Finished(Outcome::error(
+                                OutcomeKind::General,
+                                format!(
+                                    "cv3: the new print was not stored because the host state \
+                                     could not be written: {error}; {TEMPLATE_MAY_REMAIN}"
+                                ),
+                            ))
+                        }
+                    }
                 }
                 Err(failure) => {
                     let outcome = outcome_from_bind(&failure, io_failure);
@@ -3611,5 +3734,145 @@ mod tests {
             other => panic!("expected a finished identification, got {other:?}"),
         }
         assert!(transfers.is_empty());
+    }
+
+    // ---- Ownership, pinning and deletion ---------------------------------------------------
+
+    fn private_store(name: &str) -> StateStore {
+        let dir =
+            std::env::temp_dir().join(format!("cv3-tod-plugin-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        StateStore::at(dir)
+    }
+
+    fn open_script() -> VecDeque<IoReply> {
+        [
+            reply(challenge_reply(0)),
+            reply(response_reply(0)),
+            reply(open_reply(0)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn pinned_device() -> [u8; 32] {
+        cv3_core::crypto::sha256(&device_public())
+    }
+
+    fn opened_with(store: StateStore) -> Plugin {
+        let mut plugin = Plugin::with_store(store);
+        let (step, _) = open_run(&mut plugin, &mut open_script());
+        assert_eq!(step, Step::Finished(Outcome::ok()));
+        plugin
+    }
+
+    #[test]
+    fn a_sensor_with_another_identity_key_is_closed_and_refused() {
+        let store = private_store("mismatch");
+        let mut state = HostState {
+            device: Some([0x11; 32]),
+            ..HostState::default()
+        };
+        state.owned.insert(COMMIT_HANDLE);
+        store.save(&state).expect("the record is written");
+
+        let mut plugin = Plugin::with_store(store.clone());
+        let mut script = open_script();
+        script.extend(empty_reply());
+        let (step, transfers) = open_run(&mut plugin, &mut script);
+        match step {
+            Step::Finished(outcome) => {
+                assert_eq!(outcome.kind, OutcomeKind::Proto);
+                assert!(
+                    outcome.message.contains("identity key"),
+                    "{}",
+                    outcome.message
+                );
+                assert!(
+                    outcome.message.len() < crate::ffi::MESSAGE_LEN,
+                    "the recovery advice reaches the client whole: {}",
+                    outcome.message
+                );
+            }
+            other => panic!("expected a refused open, got {other:?}"),
+        }
+        assert_eq!(
+            last_out(&transfers),
+            Some(cmd::CLOSE_SESSION),
+            "the opened handle is released before the refusal is reported"
+        );
+        assert!(script.is_empty());
+        assert_eq!(
+            plugin.verify_start_with(&bound_payload(COMMIT_HANDLE), verify_ivs()),
+            Step::Finished(Outcome::error(
+                OutcomeKind::General,
+                "cv3: verification needs an open sensor session"
+            )),
+            "nothing can be matched on a refused sensor"
+        );
+        assert_eq!(store.load(), Ok(state), "a refusal changes nothing on disk");
+    }
+
+    #[test]
+    fn the_pinned_sensor_opens_and_a_damaged_record_refuses_it() {
+        let store = private_store("pinned");
+        store
+            .save(&HostState {
+                device: Some(pinned_device()),
+                ..HostState::default()
+            })
+            .expect("the record is written");
+        let _ = opened_with(store.clone());
+
+        let damaged = private_store("damaged");
+        std::fs::create_dir_all(
+            std::env::temp_dir().join(format!("cv3-tod-plugin-damaged-{}", std::process::id())),
+        )
+        .expect("created");
+        std::fs::write(
+            std::env::temp_dir()
+                .join(format!("cv3-tod-plugin-damaged-{}", std::process::id()))
+                .join(crate::store::FILE_NAME),
+            b"not a record",
+        )
+        .expect("written");
+        let mut plugin = Plugin::with_store(damaged);
+        let mut script = open_script();
+        script.extend(empty_reply());
+        let (step, transfers) = open_run(&mut plugin, &mut script);
+        assert!(
+            matches!(&step, Step::Finished(outcome) if outcome.kind == OutcomeKind::Proto
+                && outcome.message.contains(crate::store::FILE_NAME)
+                && outcome.message.len() < crate::ffi::MESSAGE_LEN),
+            "{step:?}"
+        );
+        assert_eq!(last_out(&transfers), Some(cmd::CLOSE_SESSION));
+    }
+
+    #[test]
+    fn a_successful_enrolment_records_the_template_and_pins_the_sensor() {
+        let key = session_key();
+        let store = private_store("enrol");
+        let mut plugin = opened_with(store.clone());
+        let (step, _, _) = drive_enrol(&mut plugin, &mut enrol_script(&key, 1));
+        assert_eq!(step, Step::Finished(Outcome::ok()));
+        let state = store.load().expect("the record reads back");
+        assert!(state.owns(COMMIT_HANDLE));
+        assert_eq!(state.device, Some(pinned_device()));
+    }
+
+    #[test]
+    fn a_verified_print_from_before_the_record_is_adopted() {
+        let key = session_key();
+        let store = private_store("adopt");
+        let mut plugin = opened_with(store.clone());
+        let mut script = VecDeque::new();
+        push_confirmation(&mut script, &key, 1, COMMIT_HANDLE);
+        let (step, _) = drive_verify(&mut plugin, &bound_payload(COMMIT_HANDLE), &mut script);
+        assert_eq!(step, Step::Finished(Outcome::ok()));
+        let state = store.load().expect("the record reads back");
+        assert!(state.owns(COMMIT_HANDLE));
+        assert_eq!(state.device, Some(pinned_device()));
     }
 }

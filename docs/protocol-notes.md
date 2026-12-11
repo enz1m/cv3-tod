@@ -316,6 +316,12 @@ deleting it again (expect `0x00`, then `0x1B`) needs a finger to enrol it first.
 Both measured answers carry an encrypted body. A delete answered with a zero-length reply is
 reported as neither deleted nor absent: its status word is not the sensor's answer about the object.
 
+## Sensor identity key
+
+**Measured on one sensor:** the P-256 public key in the `0x23` reply is the same on every handshake,
+and the 64 bytes after it are zero. The key identifies the chip; there is no attestation of it. The
+plugin pins its SHA-256 (trust on first use) and refuses a sensor that presents another key.
+
 ## Cancelling a capture: the sequence after `0x68` (measured 2026-10-29)
 
 `cvctl cancel-then-verify` opened one session, armed at sequence 1, sent the mid-session `0x68`,

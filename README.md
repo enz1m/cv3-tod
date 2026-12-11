@@ -15,9 +15,16 @@ declares no storage feature; prints live on the host. The stock driver's list vf
 A match means the sensor compared the presented finger with the template whose handle is recorded
 in the print and answered with that same handle. It does **not** mean:
 
-- that the other end of the cable is genuine: the channel authenticates neither side;
-- that a reply is fresh: the MAC key is a fixed constant published in the protocol, so the MAC proves
-  the frame was built by something that knows the protocol, not that the sender is the sensor;
+- that the chip proved who it is on first contact: the protocol has no attestation (the bytes after
+  the sensor's public key are zero) and the host does not authenticate itself to the chip. The plugin
+  pins the sensor's static ECDH public key at the first enrolment (or the first match of a print
+  enrolled before the pin existed) and refuses any other key afterwards. A device that presents
+  another key is refused at open; one that replays the pinned key cannot derive the session key, so
+  its replies do not decrypt. This is trust on first use: a device that impersonated the sensor
+  before the first enrolment would be pinned instead;
+- that a reply is fresh beyond the session: the MAC key is a fixed constant published in the
+  protocol, so the MAC proves the frame was built by something that knows the protocol. Freshness
+  comes from the session key, which a new host key makes different on every open;
 - that a replayed reply is detected: binding checks the reply's content, not when it was made;
 - that the confirmation touch at enrolment was the same finger as the twelve samples.
 
@@ -247,6 +254,12 @@ and `fprintd` stopped.
 type is press, and enrolment declares thirteen stages. The class advertises `VERIFY` and `IDENTIFY`;
 enrolment is gated by the non-zero stage count because this libfprint ABI has no `ENROLL` feature
 bit. The sensor's store is not decoded (ticket 16), so the driver declares no storage feature.
+
+The plugin keeps one record, `/var/lib/fprint/.cv3-tod/host-state` (mode 0600 in a 0700 directory,
+replaced atomically): the SHA-256 of the pinned sensor key and the template handles this host
+committed. A damaged record refuses the sensor instead of guessing. After a sensor or system board
+replacement the open is refused, and so is a claim to delete prints: as root, remove that file and
+the prints under `/var/lib/fprint/*/cv3`, then enrol again.
 
 What works through `fprintd`: Claim opens the `0x23`/`0x24` handshake and the wrapped `0x02`
 session, Release sends `0x04`; `fprintd-enroll` collects up to twelve samples, commits, takes one

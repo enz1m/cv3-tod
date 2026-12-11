@@ -27,6 +27,7 @@
 pub mod identity;
 pub mod plugin;
 pub mod secret;
+pub mod store;
 
 // `unsafe` is confined to that module: an `extern` block and the raw buffer ownership are the
 // minimum the C boundary needs, and no protocol code goes here. The module compiles under tests

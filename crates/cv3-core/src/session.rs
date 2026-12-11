@@ -159,6 +159,15 @@ pub struct Session {
     pub device_nonce_len: usize,
     /// Length of the host nonce sent in `0x24` (informational).
     pub host_nonce_len: usize,
+    /// SHA-256 of the sensor's P-256 public key (`X || Y`) from the `0x23` reply; zero when
+    /// unknown.
+    ///
+    /// The key was measured to be the same on every handshake, so it identifies the chip: a device
+    /// that answers with another key is not the pinned chip, and one that replays the pinned key
+    /// cannot derive this session's key without the chip's private key.
+    ///
+    /// Boxed so the session, which several operation states hold by value, stays small.
+    device_key: Box<[u8; 32]>,
     key: SessionKey,
     next_sequence: u32,
     sequence_rule: SequenceRule,
@@ -180,10 +189,22 @@ impl Session {
             client_nonce_len,
             device_nonce_len,
             host_nonce_len,
+            device_key: Box::new([0u8; 32]),
             key,
             next_sequence,
             sequence_rule: SequenceRule::SHIPPED,
         }
+    }
+
+    /// Records the public key the sensor presented in the handshake.
+    pub(crate) fn with_device_key(mut self, public: &[u8; 64]) -> Self {
+        self.device_key = Box::new(crypto::sha256(public));
+        self
+    }
+
+    /// SHA-256 of the sensor's public key: the value a host pins to recognise this chip.
+    pub fn device_key_digest(&self) -> [u8; 32] {
+        *self.device_key
     }
 
     /// Replaces the wrap-sequence reading.

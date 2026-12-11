@@ -800,6 +800,11 @@ fn handshake(
             let _ = writeln!(out, "device nonce {} bytes", session.device_nonce_len);
             let _ = writeln!(out, "host nonce {} bytes", session.host_nonce_len);
             let _ = writeln!(out, "host public key {}", hex(&run.host_public));
+            let _ = writeln!(
+                out,
+                "device key sha256 {}",
+                hex(&session.device_key_digest())
+            );
             let _ = writeln!(out, "key fingerprint {}", hex(&session.key().fingerprint()));
             if show_key {
                 let _ = writeln!(out, "key {}", hex(session.key().as_bytes()));
@@ -2845,7 +2850,7 @@ mod tests {
         assert_eq!(code, 0, "{err}");
         assert_eq!(err, "");
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 6, "no raw key without the flag: {out}");
+        assert_eq!(lines.len(), 7, "no raw key without the flag: {out}");
         assert_eq!(lines[0], format!("handle {TEST_HANDLE:#010x}"));
         assert_eq!(lines[1], "client nonce 20 bytes");
         assert_eq!(lines[2], "device nonce 20 bytes");
@@ -2855,7 +2860,12 @@ mod tests {
             .expect("host public key line");
         assert_eq!(host.len(), 128, "uncompressed P-256 public key in hex");
         assert!(host.bytes().all(|b| b.is_ascii_hexdigit()));
-        let fingerprint = lines[5]
+        let digest = lines[5]
+            .strip_prefix("device key sha256 ")
+            .expect("device key digest line");
+        assert_eq!(digest.len(), 64, "SHA-256 of the sensor's P-256 key in hex");
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        let fingerprint = lines[6]
             .strip_prefix("key fingerprint ")
             .expect("fingerprint line");
         assert_eq!(fingerprint.len(), 16);
@@ -2879,11 +2889,11 @@ mod tests {
         assert_eq!(code, 0, "{err}");
         assert_eq!(err, "");
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 7);
-        let raw = lines[6].strip_prefix("key ").expect("raw key line");
+        assert_eq!(lines.len(), 8);
+        let raw = lines[7].strip_prefix("key ").expect("raw key line");
         assert_eq!(raw.len(), 32);
         assert!(raw.bytes().all(|b| b.is_ascii_hexdigit()));
-        let fingerprint = lines[5]
+        let fingerprint = lines[6]
             .strip_prefix("key fingerprint ")
             .expect("fingerprint");
         assert_ne!(fingerprint, raw, "the fingerprint is not the key");
@@ -2899,7 +2909,7 @@ mod tests {
         assert_eq!(code, EXIT_OK, "{err}");
         assert_eq!(
             out.lines().count(),
-            6,
+            7,
             "stdout is the ordinary report: {out}"
         );
         assert!(
