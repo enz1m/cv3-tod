@@ -120,3 +120,5 @@ Cv3Action cv3_tod_identify_start (Cv3Tod *tod,
                                   const Cv3GalleryEntry *entries,
                                   gsize count);
 gint64 cv3_tod_take_match (Cv3Tod *tod);
+Cv3Action cv3_tod_delete_start (Cv3Tod *tod, const guint8 *payload, gsize length);
+Cv3Action cv3_tod_clear_start (Cv3Tod *tod);

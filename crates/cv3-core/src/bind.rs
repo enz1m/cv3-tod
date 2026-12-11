@@ -51,11 +51,11 @@ pub const ENROL_STAGES: usize = MAX_ACCEPTED_SAMPLES + 1;
 
 /// The sentence every failure after the commit carries.
 ///
-/// A template committed before a failed confirmation may remain on the sensor: without the
-/// inventory the driver cannot identify it, and without a delete command it cannot remove it. The
-/// driver says so instead of claiming a clean failure (SPEC "No unbound prints").
-pub const TEMPLATE_MAY_REMAIN: &str = "the template may remain on the sensor, and this driver \
-                                      cannot identify or remove it yet";
+/// A template committed before a failed confirmation remains on the sensor until it is deleted.
+/// [`EnrolFailure::committed_handle`] names it when the commit reply did, so the caller can delete
+/// it; the message says so instead of claiming a clean failure (SPEC "No unbound prints").
+pub const TEMPLATE_MAY_REMAIN: &str = "the template may remain on the sensor; the plugin deletes a \
+                                      committed template whose handle it learned";
 
 /// How far a whole enrolment has got, readable after any step.
 ///
@@ -79,7 +79,8 @@ impl EnrolStages {
         (self.accepted_samples + usize::from(self.confirmed)).min(ENROL_STAGES)
     }
 
-    fn collecting(progress: EnrolProgress) -> Self {
+    /// The stages of a collection that has not reached the confirmation yet.
+    pub fn collecting(progress: EnrolProgress) -> Self {
         Self {
             accepted_samples: progress.accepted_samples,
             capture_attempts: progress.capture_attempts,
@@ -211,6 +212,8 @@ pub struct EnrolFailure {
     pub error: BindError,
     /// The session, when the failure did not require tearing it down.
     pub session: Option<Session>,
+    /// The handle of a template the sensor committed before the failure, which is still stored.
+    pub committed_handle: Option<u32>,
 }
 
 impl fmt::Display for EnrolFailure {
@@ -225,6 +228,8 @@ type BindOutcome = Result<BoundEnrolment, EnrolFailure>;
 
 enum BindState {
     NotStarted,
+    /// A commit the caller drove itself; the confirmation starts with [`Operation::start`].
+    Committed(Box<EnrolledTemplate>),
     /// The sample collection and commit own the session until they finish.
     Collecting(Enrol),
     /// The confirmation owns the session; the bound record is built when it answers.
@@ -269,6 +274,27 @@ impl EnrolAndBind {
         }
     }
 
+    /// Only the confirmation touch and binding check, for a caller that drove the [`Enrol`]
+    /// collection and commit itself. `collected` is that collection's final progress.
+    ///
+    /// The split lets the caller record the committed handle before the confirmation capture is
+    /// sent, so a template the sensor stored is never left unrecorded during the touch.
+    pub fn confirming(
+        template: EnrolledTemplate,
+        collected: EnrolProgress,
+        confirmation_capture_iv: [u8; crypto::BLOCK_LEN],
+        match_iv: [u8; crypto::BLOCK_LEN],
+    ) -> Self {
+        Self {
+            session: None,
+            enrol_iv: [0; crypto::BLOCK_LEN],
+            confirmation_capture_iv,
+            match_iv,
+            state: BindState::Committed(Box::new(template)),
+            stages: EnrolStages::collecting(collected),
+        }
+    }
+
     /// How far the run has got, updated after every step.
     pub fn stages(&self) -> EnrolStages {
         self.stages
@@ -280,7 +306,15 @@ impl EnrolAndBind {
     }
 
     fn failure(&mut self, error: BindError, session: Option<Session>) -> Action<BindOutcome> {
-        self.finish(Err(EnrolFailure { error, session }))
+        let committed_handle = match &self.state {
+            BindState::Confirming { handle, .. } => Some(*handle),
+            _ => None,
+        };
+        self.finish(Err(EnrolFailure {
+            error,
+            session,
+            committed_handle,
+        }))
     }
 
     /// Mirrors the inner operation's progress, then returns its action unchanged.
@@ -359,6 +393,7 @@ impl EnrolAndBind {
                 return self.finish(Err(EnrolFailure {
                     error: BindError::AlreadyFinished,
                     session: None,
+                    committed_handle: None,
                 }));
             }
         };
@@ -405,16 +440,26 @@ impl Operation for EnrolAndBind {
     type Output = BindOutcome;
 
     fn start(&mut self) -> Action<BindOutcome> {
+        if let BindState::Committed(_) = self.state {
+            let BindState::Committed(template) =
+                std::mem::replace(&mut self.state, BindState::Done)
+            else {
+                unreachable!("the state was just matched");
+            };
+            return self.start_confirmation(Ok(*template));
+        }
         if !matches!(self.state, BindState::NotStarted) {
             return self.finish(Err(EnrolFailure {
                 error: BindError::AlreadyFinished,
                 session: None,
+                committed_handle: None,
             }));
         }
         let Some(session) = self.session.take() else {
             return self.finish(Err(EnrolFailure {
                 error: BindError::AlreadyFinished,
                 session: None,
+                committed_handle: None,
             }));
         };
         self.state = BindState::Collecting(Enrol::new(session, self.enrol_iv));
@@ -430,6 +475,14 @@ impl Operation for EnrolAndBind {
             BindState::NotStarted => self.finish(Err(EnrolFailure {
                 error: BindError::UnexpectedEvent,
                 session: None,
+                committed_handle: None,
+            })),
+            // An event before the confirmation started: the caller still holds the commit's
+            // handle, so it is named for cleanup.
+            BindState::Committed(template) => self.finish(Err(EnrolFailure {
+                error: BindError::UnexpectedEvent,
+                session: None,
+                committed_handle: template.handle,
             })),
             BindState::Collecting(mut enrol) => {
                 let action = enrol.step(event);
@@ -454,6 +507,7 @@ impl Operation for EnrolAndBind {
             BindState::Done => self.finish(Err(EnrolFailure {
                 error: BindError::AlreadyFinished,
                 session: None,
+                committed_handle: None,
             })),
         }
     }

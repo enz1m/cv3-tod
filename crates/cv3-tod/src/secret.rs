@@ -84,6 +84,11 @@ impl VerifyIvs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RandomError(pub String);
 
+/// A fresh IV for one object-store command.
+pub fn command_iv() -> Result<[u8; BLOCK_LEN], RandomError> {
+    random_bytes()
+}
+
 impl fmt::Display for RandomError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "cannot read OS randomness: {}", self.0)

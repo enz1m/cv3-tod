@@ -38,6 +38,8 @@ typedef struct _FpiDeviceCv3
   gboolean enrolling;
   gboolean verifying;
   gboolean identifying;
+  gboolean deleting;
+  gboolean clearing;
   /* The template print libfprint handed to the enroll vfunc; borrowed for the action only. */
   FpPrint *enroll_print;
   /* The gallery libfprint handed to the identify vfunc, ref'd until the completion reports it. */
@@ -376,6 +378,20 @@ cv3_tod_fail_current_operation (FpDevice *device, Cv3FinishKind kind, const gcha
                                     fpi_device_error_new_msg (cv3_tod_error_for (kind), "%s",
                                                               message));
     }
+  else if (self->deleting)
+    {
+      self->deleting = FALSE;
+      fpi_device_delete_complete (device,
+                                  fpi_device_error_new_msg (cv3_tod_error_for (kind), "%s",
+                                                            message));
+    }
+  else if (self->clearing)
+    {
+      self->clearing = FALSE;
+      fpi_device_clear_storage_complete (device,
+                                         fpi_device_error_new_msg (cv3_tod_error_for (kind),
+                                                                   "%s", message));
+    }
   else if (self->closing)
     {
       cv3_tod_close_finished (device);
@@ -547,8 +563,8 @@ cv3_tod_dispatch (FpDevice *device, Cv3Action action)
                 device, NULL,
                 fpi_device_error_new_msg (
                   FP_DEVICE_ERROR_GENERAL,
-                  "cv3: the enrolment was cancelled; a template may remain on the sensor and "
-                  "cannot be identified or removed yet"));
+                  "cv3: the enrolment was cancelled after the template was stored; it is "
+                  "recorded as this host's and removed by the next storage clear"));
               return;
             }
           if (action.status == 0)
@@ -569,6 +585,9 @@ cv3_tod_dispatch (FpDevice *device, Cv3Action action)
                   return;
                 }
               cv3_tod_set_print_payload (print, payload, len);
+              /* The template lives on the sensor; the payload only names it. fprintd asks the
+               * driver to delete device-stored prints when the user deletes them. */
+              fpi_print_set_device_stored (print, TRUE);
               /* `fpi_device_get_enroll_data` hands back a borrowed print (transfer none), while
                * `fpi_device_enroll_complete` takes ownership (transfer full). Passing the borrowed
                * pointer makes the completion consume the task's reference, and the task frees it
@@ -623,6 +642,23 @@ cv3_tod_dispatch (FpDevice *device, Cv3Action action)
           cv3_tod_identify_finished (device, &action);
           cv3_tod_clear_gallery (self);
           return;
+        }
+      else if (self->deleting || self->clearing)
+        {
+          /* A delete is never cancelled by the client and never reports a match: it ends with
+           * success or the mapped device error. */
+          GError *error = NULL;
+          gboolean clearing = self->clearing;
+
+          self->deleting = FALSE;
+          self->clearing = FALSE;
+          if (action.status != 0)
+            error = fpi_device_error_new_msg (cv3_tod_error_for (action.error_code), "%s",
+                                              action.message);
+          if (clearing)
+            fpi_device_clear_storage_complete (device, error);
+          else
+            fpi_device_delete_complete (device, error);
         }
       else if (self->closing)
         {
@@ -749,6 +785,8 @@ cv3_tod_open (FpDevice *device)
   self->enrolling = FALSE;
   self->verifying = FALSE;
   self->identifying = FALSE;
+  self->deleting = FALSE;
+  self->clearing = FALSE;
   self->enroll_print = NULL;
   cv3_tod_clear_gallery (self);
   if (self->tod != NULL)
@@ -767,6 +805,8 @@ cv3_tod_close (FpDevice *device)
   self->enrolling = FALSE;
   self->verifying = FALSE;
   self->identifying = FALSE;
+  self->deleting = FALSE;
+  self->clearing = FALSE;
   self->enroll_print = NULL;
   cv3_tod_clear_gallery (self);
 
@@ -955,6 +995,91 @@ cv3_tod_identify (FpDevice *device)
   g_array_unref (entries);
 }
 
+/* Whether no other operation is running, so a delete or clear may start. */
+static gboolean
+cv3_tod_idle (FpiDeviceCv3 *self)
+{
+  return self->tod != NULL && !self->opening && !self->closing && !self->enrolling
+         && !self->verifying && !self->identifying && !self->deleting && !self->clearing;
+}
+
+/* Deletes the template the print names from the sensor.
+ *
+ * The print's `fpi-data` is handed to Rust exactly as verify hands it: Rust decodes the bound record
+ * and deletes the one template handle it names, which this host's enrolment created. A template the
+ * sensor no longer holds counts as deleted. fprintd opens the device itself for a delete when no
+ * client holds it, so the session is always the one the open left behind.
+ */
+static void
+cv3_tod_delete (FpDevice *device)
+{
+  FpiDeviceCv3 *self = CV3_TOD_DEVICE (device);
+  FpPrint *print = NULL;
+  GVariant *data = NULL;
+  const guint8 *payload;
+  gsize length = 0;
+
+  if (!cv3_tod_idle (self))
+    {
+      fpi_device_delete_complete (
+        device, fpi_device_error_new_msg (FP_DEVICE_ERROR_NOT_OPEN,
+                                          "cv3: the sensor session is not open"));
+      return;
+    }
+
+  fpi_device_get_delete_data (device, &print);
+  if (print == NULL)
+    {
+      fpi_device_delete_complete (
+        device, fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_NOT_FOUND,
+                                          "cv3: libfprint supplied no print to delete"));
+      return;
+    }
+
+  g_object_get (print, "fpi-data", &data, NULL);
+  if (data == NULL)
+    {
+      fpi_device_delete_complete (
+        device, fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_NOT_FOUND,
+                                          "cv3: the print carries no stored record"));
+      return;
+    }
+  if (!g_variant_is_of_type (data, G_VARIANT_TYPE ("ay")))
+    {
+      g_variant_unref (data);
+      fpi_device_delete_complete (
+        device, fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
+                                          "cv3: the print's fpi-data is not a byte array"));
+      return;
+    }
+
+  payload = g_variant_get_fixed_array (data, &length, 1);
+  self->deleting = TRUE;
+  /* Rust decodes the bytes synchronously and keeps no pointer. */
+  cv3_tod_dispatch (device, cv3_tod_delete_start (self->tod, payload, length));
+  g_variant_unref (data);
+}
+
+/* Deletes every template this host enrolled. The sensor's store is shared with other operating
+ * systems and cannot be listed, so Rust deletes only the handles it recorded when it committed
+ * them; anything else on the chip is left alone. */
+static void
+cv3_tod_clear_storage (FpDevice *device)
+{
+  FpiDeviceCv3 *self = CV3_TOD_DEVICE (device);
+
+  if (!cv3_tod_idle (self))
+    {
+      fpi_device_clear_storage_complete (
+        device, fpi_device_error_new_msg (FP_DEVICE_ERROR_NOT_OPEN,
+                                          "cv3: the sensor session is not open"));
+      return;
+    }
+
+  self->clearing = TRUE;
+  cv3_tod_dispatch (device, cv3_tod_clear_start (self->tod));
+}
+
 static void
 cv3_tod_shim_class_init (FpiDeviceCv3Class *klass)
 {
@@ -965,14 +1090,20 @@ cv3_tod_shim_class_init (FpiDeviceCv3Class *klass)
   device_class->type = FP_DEVICE_TYPE_USB;
   device_class->id_table = cv3_tod_id_table;
   device_class->scan_type = FP_SCAN_TYPE_PRESS;
-  /* Exactly the features this driver implements: VERIFY and IDENTIFY. libfprint 1.95 requires a
-   * class to advertise something and has no ENROLL flag, so enrolment rides on nr_enroll_stages
-   * below. The feature mask is static and there is no per-gallery bit, so IDENTIFY is declared
-   * unconditionally; the vfunc itself returns no match for an empty or unusable gallery, which is
-   * the honest reading of "identification is declared whenever prints are bound" in this ABI. This
-   * driver still cannot capture an image or list, delete and clear the sensor's store, so those
-   * bits stay clear and the matching vfuncs stay NULL. */
-  device_class->features = FP_DEVICE_FEATURE_VERIFY | FP_DEVICE_FEATURE_IDENTIFY;
+  /* Exactly the features this driver implements. libfprint 1.95 requires a class to advertise
+   * something and has no ENROLL flag, so enrolment rides on nr_enroll_stages below. The feature
+   * mask is static and there is no per-gallery bit, so IDENTIFY is declared unconditionally; the
+   * vfunc itself returns no match for an empty or unusable gallery.
+   *
+   * Templates live on the sensor, so STORAGE, STORAGE_DELETE and STORAGE_CLEAR are declared:
+   * fprintd then deletes a print's template when the user deletes the print. STORAGE_LIST stays
+   * clear. The sensor refuses to enumerate its store, and a list built from the host's own record
+   * would let fprintd delete host prints whenever that record and the sensor disagreed. Without
+   * LIST, fprintd clears storage before the first enrolment on a host with no prints, which
+   * removes only templates this host recorded as its own. */
+  device_class->features = FP_DEVICE_FEATURE_VERIFY | FP_DEVICE_FEATURE_IDENTIFY
+                           | FP_DEVICE_FEATURE_STORAGE | FP_DEVICE_FEATURE_STORAGE_DELETE
+                           | FP_DEVICE_FEATURE_STORAGE_CLEAR;
   /* Up to twelve accepted samples plus the confirmation touch; the sensor may complete early. The
    * number comes from the core, so the class and the progress reports cannot disagree. */
   device_class->nr_enroll_stages = cv3_tod_enrol_stages ();
@@ -985,6 +1116,8 @@ cv3_tod_shim_class_init (FpiDeviceCv3Class *klass)
   device_class->enroll = cv3_tod_enroll;
   device_class->verify = cv3_tod_verify;
   device_class->identify = cv3_tod_identify;
+  device_class->delete = cv3_tod_delete;
+  device_class->clear_storage = cv3_tod_clear_storage;
   /* No cancel vfunc: libfprint cancels the action's GCancellable itself, and the finger wait is
    * the only transfer submitted with it. Adding one here would be a second cancellation source
    * racing that cancellable; the class harness pins this NULL. */
@@ -1001,6 +1134,8 @@ cv3_tod_shim_init (FpiDeviceCv3 *self)
   self->enrolling = FALSE;
   self->verifying = FALSE;
   self->identifying = FALSE;
+  self->deleting = FALSE;
+  self->clearing = FALSE;
   self->enroll_print = NULL;
   self->identify_prints = NULL;
 }

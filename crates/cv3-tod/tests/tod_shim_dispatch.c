@@ -202,6 +202,24 @@ cv3_tod_take_match (Cv3Tod *tod)
   return identify_match_index;
 }
 
+Cv3Action
+cv3_tod_delete_start (Cv3Tod *tod, const guint8 *payload, gsize length)
+{
+  (void) tod;
+  (void) payload;
+  (void) length;
+
+  return finish_action (CV3_FINISH_OK, "");
+}
+
+Cv3Action
+cv3_tod_clear_start (Cv3Tod *tod)
+{
+  (void) tod;
+
+  return finish_action (CV3_FINISH_OK, "");
+}
+
 static Cv3Action
 command_action (void)
 {

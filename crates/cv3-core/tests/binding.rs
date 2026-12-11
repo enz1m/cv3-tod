@@ -12,7 +12,7 @@ use cv3_core::bind::{
     TEMPLATE_MAY_REMAIN,
 };
 use cv3_core::crypto::{self, BLOCK_LEN, SESSION_KEY_LEN};
-use cv3_core::enrol::MAX_ACCEPTED_SAMPLES;
+use cv3_core::enrol::{Enrol, MAX_ACCEPTED_SAMPLES};
 use cv3_core::frame;
 use cv3_core::print::{PRINT_PAYLOAD_LEN, PrintSource};
 use cv3_core::proto::{attr, cmd, status};
@@ -267,6 +267,54 @@ fn an_early_completion_binds_the_print_in_three_stages() {
 }
 
 #[test]
+fn a_caller_driven_commit_continues_with_the_same_confirmation() {
+    let key = sensor_key();
+    let mut transport = ScriptedTransport::default();
+    let session = opened_session(&mut transport);
+
+    push_discard(&mut transport, &key);
+    push_start(&mut transport);
+    push_sample(&mut transport, &key, status::SAMPLE_ACCEPTED, None);
+    push_sample(&mut transport, &key, status::OK, Some(&ENROLMENT_ID));
+    push_commit(&mut transport, &key, &commit_plaintext(COMMIT_HANDLE));
+
+    let mut enrol = Enrol::new(session, base_iv());
+    let mut action = enrol.start();
+    let template = loop {
+        match action {
+            Action::Send(frame) => action = enrol.step(transport.command(&frame)),
+            Action::WaitFinger => action = enrol.step(transport.wait_finger()),
+            Action::Finish(result) => break result.expect("the commit succeeds"),
+        }
+    };
+    assert_eq!(template.handle, Some(COMMIT_HANDLE));
+    let sent_before_confirmation = sent_commands(&transport).len();
+
+    push_confirmation(&mut transport, &key, 1, COMMIT_HANDLE);
+    let mut confirm = EnrolAndBind::confirming(
+        template,
+        enrol.progress(),
+        confirmation_capture_iv(),
+        match_iv(),
+    );
+    assert_eq!(
+        confirm.stages().accepted_samples,
+        2,
+        "the collection carries over"
+    );
+    let (outcome, stages) = drive(&mut confirm, &mut transport);
+    transport.assert_exhausted();
+    let bound = outcome.expect("the confirmation matches");
+    assert_eq!(bound.match_id, COMMIT_HANDLE);
+    assert_eq!(bound.template_id, ENROLMENT_ID);
+    assert_eq!(
+        sent_commands(&transport)[sent_before_confirmation..],
+        [cmd::ARM_CAPTURE, cmd::IDENTIFY_HANDLES]
+    );
+    assert_eq!(stages.last().expect("a snapshot").completed(), 3);
+}
+
+#[test]
 fn twelve_samples_and_the_confirmation_are_thirteen_stages_and_never_more() {
     let key = sensor_key();
     let mut transport = ScriptedTransport::default();
@@ -358,6 +406,11 @@ fn a_confirmation_no_match_stores_no_print_and_keeps_the_session() {
         HANDLE
     );
     assert!(!stages.last().expect("a final snapshot").confirmed);
+    assert_eq!(
+        failure.committed_handle,
+        Some(COMMIT_HANDLE),
+        "the failure names the committed template so the caller can delete it"
+    );
     assert!(failure.error.may_have_stored_template());
     let text = failure.error.to_string();
     assert!(text.contains("did not match"), "{text}");
@@ -426,6 +479,7 @@ fn a_confirmation_that_never_happens_fails_and_names_the_remaining_template() {
         ))
     );
     assert!(failure.error.to_string().contains(TEMPLATE_MAY_REMAIN));
+    assert_eq!(failure.committed_handle, Some(COMMIT_HANDLE));
     assert_eq!(
         failure.session, None,
         "the confirmation tore the session down"
@@ -721,6 +775,7 @@ fn a_finished_enrolment_is_inert_and_does_not_panic() {
         Action::Finish(Err(EnrolFailure {
             error: BindError::AlreadyFinished,
             session: None,
+            committed_handle: None,
         }))
     );
     assert!(matches!(

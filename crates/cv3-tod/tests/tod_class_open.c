@@ -128,8 +128,10 @@ check_identity (FpDeviceClass *klass)
    * per-gallery feature; the vfunc itself returns no match for an empty or unusable gallery. */
   check (klass->nr_enroll_stages == 13,
          "the class declares thirteen enrolment stages (got %d)", klass->nr_enroll_stages);
-  check (klass->features == (FP_DEVICE_FEATURE_VERIFY | FP_DEVICE_FEATURE_IDENTIFY),
-         "the class declares VERIFY and IDENTIFY and nothing else (got 0x%02x)",
+  check (klass->features == (FP_DEVICE_FEATURE_VERIFY | FP_DEVICE_FEATURE_IDENTIFY
+                             | FP_DEVICE_FEATURE_STORAGE | FP_DEVICE_FEATURE_STORAGE_DELETE
+                             | FP_DEVICE_FEATURE_STORAGE_CLEAR),
+         "the class declares VERIFY, IDENTIFY, STORAGE, STORAGE_DELETE and STORAGE_CLEAR only (got 0x%02x)",
          klass->features);
 
   check (klass->id_table != NULL, "the class has an id table");
@@ -153,6 +155,8 @@ check_unconditional_vfuncs (FpDeviceClass *klass)
   check (klass->enroll != NULL, "enroll is set");
   check (klass->verify != NULL, "verify is set");
   check (klass->identify != NULL, "identify is set because IDENTIFY is declared");
+  check (klass->delete != NULL, "delete is set because STORAGE_DELETE is declared");
+  check (klass->clear_storage != NULL, "clear_storage is set because STORAGE_CLEAR is declared");
 }
 
 /* The features this driver does not declare must stay NULL, or libfprint would offer an operation
@@ -162,8 +166,6 @@ check_undeclared_vfuncs (FpDeviceClass *klass)
 {
   check (klass->capture == NULL, "capture is not offered");
   check (klass->list == NULL, "list is not offered");
-  check (klass->delete == NULL, "delete is not offered");
-  check (klass->clear_storage == NULL, "clear_storage is not offered");
   /* No second cancellation source: libfprint cancels the action's GCancellable itself, and the
    * finger wait is the only transfer submitted with it. */
   check (klass->cancel == NULL, "cancel is NULL; the GCancellable is the only cancel source");

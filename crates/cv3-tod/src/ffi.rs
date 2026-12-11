@@ -527,6 +527,52 @@ pub unsafe extern "C" fn cv3_tod_verify_start(
     session.publish(step)
 }
 
+/// Starts deleting the template a print names.
+///
+/// `payload` is the print's `fpi-data`; Rust decodes it exactly as verification does and deletes
+/// the template handle the bound record names. An empty payload finishes with
+/// [`OutcomeKind::DataNotFound`] and a foreign one with [`OutcomeKind::DataInvalid`].
+///
+/// # Safety
+///
+/// `tod` must be null or a live pointer from [`cv3_tod_create`]; `payload` must be null or point to
+/// `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cv3_tod_delete_start(
+    tod: *mut Cv3Tod,
+    payload: *const u8,
+    len: usize,
+) -> Cv3Action {
+    // SAFETY: the caller guarantees `tod` is live; `as_mut` is null safe.
+    let Some(session) = (unsafe { tod.as_mut() }) else {
+        return Cv3Action::error("cv3: the plugin session was not created");
+    };
+    // SAFETY: as in `cv3_tod_verify_start`.
+    let bytes: &[u8] = if payload.is_null() || len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(payload, len) }
+    };
+    let step = session.plugin.delete_start(bytes);
+    session.publish(step)
+}
+
+/// Starts deleting every template this host enrolled. Templates other systems stored on the
+/// sensor are never touched.
+///
+/// # Safety
+///
+/// `tod` must be null or a live pointer from [`cv3_tod_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cv3_tod_clear_start(tod: *mut Cv3Tod) -> Cv3Action {
+    // SAFETY: the caller guarantees `tod` is live; `as_mut` is null safe.
+    let Some(session) = (unsafe { tod.as_mut() }) else {
+        return Cv3Action::error("cv3: the plugin session was not created");
+    };
+    let step = session.plugin.clear_start();
+    session.publish(step)
+}
+
 /// Starts an identification over the gallery `libfprint` supplied.
 ///
 /// Each entry carries one print's gallery position and the bytes of its `fpi-data`; an entry with no

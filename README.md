@@ -6,9 +6,11 @@ A Linux driver project for the Dell/Broadcom **ControlVault 3** fingerprint sens
 Status: a working libfprint TOD plugin plus the protocol probe. The core speaks the sensor's ECDH
 handshake and secure session and performs capture, enrolment, verification and identification;
 `crates/cv3-tod` drives it through `fprintd` (open/close, enrol with a binding confirmation, verify
-with the id binding, cancel) and through libfprint for identification. The sensor's template
-inventory is **undecoded** (ticket 16), so listing and deletion are not implemented and the driver
-declares no storage feature; prints live on the host. The stock driver's list vfunc is a no-op too.
+with the id binding, cancel, delete) and through libfprint for identification and clearing. Templates
+live on the sensor and the host print names one by its handle. Deletion uses the vendor's object
+delete (`0x0A`). The sensor refuses to enumerate its store (`0x0D` answers `0x100015`), so the
+plugin records the handle of every template it commits and deletes or clears only those: templates
+another operating system stored on the same chip are never touched.
 
 ## What a match proves
 
@@ -251,9 +253,11 @@ and `fprintd` stopped.
 `crates/cv3-tod` builds `libcv3_tod.so`, a libfprint TOD driver. The class id is `cv3`, the full name is
 `Dell/Broadcom ControlVault 3 fingerprint` and the device name `fprintd-list` prints is
 `Dell/Broadcom ControlVault 3`, the id table matches `0a5c:5843`, the scan
-type is press, and enrolment declares thirteen stages. The class advertises `VERIFY` and `IDENTIFY`;
-enrolment is gated by the non-zero stage count because this libfprint ABI has no `ENROLL` feature
-bit. The sensor's store is not decoded (ticket 16), so the driver declares no storage feature.
+type is press, and enrolment declares thirteen stages. The class advertises `VERIFY`, `IDENTIFY`,
+`STORAGE`, `STORAGE_DELETE` and `STORAGE_CLEAR`; enrolment is gated by the non-zero stage count
+because this libfprint ABI has no `ENROLL` feature bit. `STORAGE_LIST` is not declared: the sensor
+cannot be listed, and a list built from the host's own record would let `fprintd` delete host prints
+whenever that record and the sensor disagreed.
 
 The plugin keeps one record, `/var/lib/fprint/.cv3-tod/host-state` (mode 0600 in a 0700 directory,
 replaced atomically): the SHA-256 of the pinned sensor key and the template handles this host
@@ -265,9 +269,13 @@ What works through `fprintd`: Claim opens the `0x23`/`0x24` handshake and the wr
 session, Release sends `0x04`; `fprintd-enroll` collects up to twelve samples, commits, takes one
 confirmation touch and stores a bound print; `fprintd-verify` captures, sends `0x2F` with the print's
 recorded handle and accepts only a verdict `1` for that handle; cancelling a prompt aborts only the
-finger wait, tears the session down and returns at once. Missing: listing and deletion (no decoded
-inventory, no known delete command), and identification through `fprintd`, whose 1.94 D-Bus
-interface has no identification call. Identification works at the libfprint level, and
+finger wait, tears the session down and returns at once; `fprintd-delete` deletes the template the
+print names (a template the sensor no longer holds counts as deleted; a reply without a body keeps
+it recorded), and `fprintd` clears the host's recorded templates before the first enrolment on a
+host with no prints. The plugin records a committed handle, with the session's sensor key, before
+the confirmation touch. An enrolment whose confirmation fails deletes that template on the same
+session, or leaves it recorded for the next clear when the session is gone. Missing: listing, and identification through
+`fprintd`, whose 1.94 D-Bus interface has no identification call. Identification works at the libfprint level, and
 `scripts/identify-hardware.sh` drives it.
 
 Build, install and uninstall are in [Installation](#installation). Installing adds exactly
