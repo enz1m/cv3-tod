@@ -276,15 +276,45 @@ magic `CV3P`, version 1, flags, the enrolment id, and the match id. A verificati
 when the print is bound, the reply has the measured shape, the verdict is `1` and the id equals the
 recorded one. Unknown versions, foreign payloads and unbound records are typed errors.
 
+## Command numbers
+
+**Read from the vendor's Linux TOD library.** Every `cv_*` call there builds a parameter list and
+passes it, with its command number, to one common function (`cvhManageCVAPICall`). The numbers the
+fingerprint path uses agree with the measured ones (`0x02` open, `0x04` close, `0x66` arm, `0x68`
+cancel, `0x6C`/`0x6D`/`0x6E` enrolment, `0x72` verify, `0x73` identify, `0x8A` enrolment start). The
+object store calls are `0x0A` `cv_delete_object`, `0x0D` `cv_enumerate_objects` and `0x71`
+`cv_enumerate_objects_direct`; `0x33`/`0x34` are `cv_bind`/`cv_bind_challenge`.
+
+A parameter is `u32 type, u32 length` followed by the value padded to four bytes. Type 0 is an input
+value, type 2 an input buffer and type 3 an output buffer, of which only the header is sent (its
+length is the capacity offered). The attribute byte is `0x40 | 0x04 | 0x01`, plus `0x02` when the
+call passes a callback block; `cv_delete_object` always passes one.
+
 ## Inventory
 
-Not yet established. Ticket 16 owns the `0x2F` inventory query and the reply format. The reference
-only dumps the reply; that is not a decoded format.
+The reference tool's `0x2F` with attr `0x42` is not an inventory query: `0x2F` is the identify
+command, and the sensor refuses that form with `0x0E`. The vendor enumeration is `0x0D`
+`(0,4,session) (0,2,object type) (3,capacity)`, whose reply would be one type-3 entry holding `u32`
+object handles.
+
+**Measured on one sensor:** `0x0D` is refused with status `0x100015` for object type 0 (all) and for
+every type the vendor library accepts (1 to 13 and 17). The vendor fingerprint driver never calls it,
+and its `list` is a no-op. The store therefore cannot be listed; the plugin records the handles it
+commits instead.
 
 ## Deletion
 
-Not yet established. Ticket 21 owns whether a delete command exists at all. Until then, deletion is
-reported as unsupported rather than emulated.
+**Read from the vendor library:** its fingerprint `delete` reads the template handle from the stored
+print and calls `cv_delete_object(handle)`: `0x0A`, attr `0x47`,
+`(0,4,session) (0,4,object) (2,0)` (an empty authorisation list), inside the open session.
+
+**Measured on one sensor:** `0x0A` for a handle the sensor does not hold answers `0x1B`, the value the
+vendor library returns for an invalid object handle, and the session stays usable. The full path
+(`fprintd-delete` → libfprint → plugin → `0x0A`) completes. Deleting an enrolled template and then
+deleting it again (expect `0x00`, then `0x1B`) needs a finger to enrol it first.
+
+Both measured answers carry an encrypted body. A delete answered with a zero-length reply is
+reported as neither deleted nor absent: its status word is not the sensor's answer about the object.
 
 ## Cancelling a capture: the sequence after `0x68` (measured 2026-10-29)
 

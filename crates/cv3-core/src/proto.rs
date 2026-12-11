@@ -34,9 +34,15 @@ pub mod cmd {
     /// names. The vendor's `cv_do_fingerprint_identify` sends this same parameter list with `0x2F`
     /// when it has no hash pointer, and the sensor refused it silently as `0x73`.
     pub const IDENTIFY_HANDLES: u16 = 0x2F;
-    /// Query the sensor's template inventory: the same opcode as [`IDENTIFY_HANDLES`] with attr
-    /// `0x42` instead of `0x47`. Its reply format is not yet decoded.
+    /// The reference tool's "inventory query": the same opcode as [`IDENTIFY_HANDLES`] with attr
+    /// `0x42` instead of `0x47`. The sensor refuses it (`0x0E`); the vendor library has no such
+    /// call. The store is listed with [`ENUMERATE_OBJECTS`].
     pub const INVENTORY: u16 = 0x2F;
+    /// Delete one stored object by handle (wrapped): the vendor's `cv_delete_object`.
+    pub const DELETE_OBJECT: u16 = 0x0A;
+    /// List the handles of the stored objects the session can see (wrapped): the vendor's
+    /// `cv_enumerate_objects`.
+    pub const ENUMERATE_OBJECTS: u16 = 0x0D;
 }
 
 /// Attribute byte at header offset 10. A command's attribute is part of its identity: the same

@@ -32,7 +32,9 @@ guessed. What the driver does not claim is as important as what it does.
 | `handshake` | Runs `0x23`/`0x24`, derives the session key and releases the handle. |
 | `open` / `close` | Opens the wrapped `0x02` session and releases it with plain `0x04`. |
 | `capture` | Arms `0x66`, waits for the finger, reads the sample hash and tears the session down. `--hex` also prints the decrypted arm reply: its lengths, hex rows and TLV scan. |
-| `inventory` | Sends the wrapped `0x2F` inventory query and dumps its reply: the raw and plaintext lengths, the plaintext in 16-byte rows and a best-effort TLV scan. It is the ticket-16 measurement tool and does not yet decode the reply. |
+| `inventory` | Sends the reference tool's wrapped `0x2F` "inventory" query and dumps its reply. The sensor refuses it with `0x0E`; the vendor library has no such call. Kept as a measurement tool. |
+| `objects` | Sends the vendor's object enumeration (`0x0D`, `--type` selects an object type) and prints the handles, or the refusal status and its decrypted body. The sensor measured here refuses every type with `0x100015`. |
+| `delete-object` | Deletes one object by `--handle` with the vendor's `0x0A`. A handle the sensor does not hold answers `0x1B`. It deletes whatever handle it is given, including another system's template: use it only for handles you enrolled. |
 | `enroll` | Discards, starts, captures, submits, commits and prints the template id it now holds. `--commit-sample-hash` forces the last sample hash into the commit; `--show-commit` prints the decrypted `0x6E` reply, its lengths and TLV scan. |
 | `enroll-then-verify` | Enrols and commits, then takes one confirmation touch and matches it in the **same session**. It reports whether a match immediately after a commit works, and when the commit reply names a handle it matches on `0x2F`, records that handle in the `CV3P` payload and prints `print accepted`/`print rejected`; with no handle it falls back to `0x73`. `--commit-sample-hash` forces the last sample hash into the commit and the confirmation match; `--show-commit` dumps the commit reply; `--handle` adds `u32` template handles. When the commit reply names a handle, the confirmation matches it with `0x2F` and the probe prints the bound print payload it would store. |
 | `verify` | Captures and sends the vendor's identify: **`0x2F`** by default (no hash, matches the `u32` handle array) and **`0x73`** when `--template` supplies a hash. Prints the command sent, the raw status, the verdict word, the matched template handle, the reply lengths and the decrypted plaintext with a TLV scan. `--template <40 hex>` adds the optional `(3,20,hash)` entry; `--handle` adds `u32` template handles to the one-to-many array and enables the binding check (`binding accepted` only when the reply carries that exact id); `--command 72` sends the one-to-one verify instead. |
@@ -319,6 +321,9 @@ raw reply length, the plaintext length, 16-byte hex rows and the TLV scan. The v
 saves its reply through an out list of a type-3 blob and a type-0 `u32`; that `u32` is the template
 handle identify later names, so this is the measurement tickets 06/07/09/20 need. Recordings stay
 wire-only: the plaintext is printed, never recorded.
+
+`cvctl objects` and `cvctl delete-object` use the vendor's object commands, read from its Linux TOD
+library (`cv_enumerate_objects`, `cv_delete_object`): see `docs/protocol-notes.md`.
 
 `cvctl inventory` reports the two lengths, the decrypted plaintext and a best-effort TLV scan of the
 `0x2F` reply, without assuming the reply lists stored templates. Measured 2026-10-29: the query is
